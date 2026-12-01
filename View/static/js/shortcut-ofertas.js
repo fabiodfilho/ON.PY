@@ -12,6 +12,12 @@ document.addEventListener("DOMContentLoaded", () => {
     const successToast = document.getElementById("successToast");
     const apiTokenInput = document.getElementById("api_token");
     const subcontasInput = document.getElementById("subcontas");
+    const btnRunLabel = btnRun.querySelector("span");
+    let abortController = null;
+    let currentJobId = null;
+    let isRunning = false;
+    let cancelRequested = false;
+    let hasError = false;
 
     const toggleBtn = document.getElementById("toggleToken");
     if (toggleBtn) {
@@ -27,6 +33,30 @@ document.addEventListener("DOMContentLoaded", () => {
             consoleEl.innerHTML =
                 '<p class="text-slate-500">// Logs limpos.</p>';
         });
+    }
+
+    btnRun.addEventListener("click", (event) => {
+        if (!isRunning) return;
+        event.preventDefault();
+        if (cancelRequested) return;
+        cancelRequested = true;
+        if (currentJobId) {
+            abortController?.abort();
+            cancelJob(currentJobId).catch((error) => {
+                addLog(`Falha ao cancelar: ${error.message}`, "error");
+            });
+        }
+    });
+
+    async function cancelJob(jobId) {
+        const response = await fetch(`/api/shortcuts/ofertas/cancel/${jobId}`, {
+            method: "POST",
+            cache: "no-store",
+        });
+        if (!response.ok) {
+            const error = await response.json().catch(() => ({}));
+            throw new Error(error.error || `Erro HTTP ${response.status}`);
+        }
     }
 
     function addLog(msg, type = "info") {
@@ -97,6 +127,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     form.addEventListener("submit", async (event) => {
         event.preventDefault();
+        if (isRunning) return;
 
         const token = apiTokenInput.value.trim();
         const validacao = validarFormulario(token, subcontasInput.value);
@@ -110,7 +141,14 @@ document.addEventListener("DOMContentLoaded", () => {
             return;
         }
 
-        btnRun.disabled = true;
+        isRunning = true;
+        abortController = new AbortController();
+        currentJobId = null;
+        cancelRequested = false;
+        hasError = false;
+        btnRunLabel.textContent = "Cancelar operação";
+        btnRun.classList.remove("bg-brand-600", "hover:bg-brand-700");
+        btnRun.classList.add("bg-rose-600", "hover:bg-rose-700");
         if (downloadContainer) downloadContainer.classList.add("hidden");
         if (successToast) successToast.classList.add("hidden");
 
@@ -127,42 +165,88 @@ document.addEventListener("DOMContentLoaded", () => {
         formData.append("subcontas", validacao.subcontasLimpas.join(","));
 
         try {
-            const response = await fetch("/api/shortcuts/ofertas/executar", {
+            const startResponse = await fetch("/api/shortcuts/ofertas/start", {
                 method: "POST",
                 body: formData,
+                cache: "no-store",
+                signal: abortController.signal,
             });
 
-            if (!response.ok) {
-                addLog("Erro na resposta do servidor.", "error");
+            if (!startResponse.ok) {
+                const error = await startResponse.json().catch(() => ({}));
+                addLog(error.error || `Erro HTTP ${startResponse.status}`, "error");
                 statusBadge.innerHTML =
                     '<span class="w-2 h-2 rounded-full bg-rose-500"></span> Erro';
                 return;
             }
 
-            const reader = response.body.getReader();
-            const decoder = new TextDecoder();
-            let pendingLine = "";
-
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-
-                pendingLine += decoder.decode(value, { stream: true });
-                const lines = pendingLine.split("\n");
-                pendingLine = lines.pop();
-                lines.forEach(processLogLine);
+            const startData = await startResponse.json();
+            if (!startData.job_id) {
+                throw new Error("O servidor não retornou o identificador da execução.");
             }
+            currentJobId = startData.job_id;
 
-            pendingLine += decoder.decode();
-            if (pendingLine) processLogLine(pendingLine);
-            statusBadge.innerHTML =
-                '<span class="w-2 h-2 rounded-full bg-emerald-500"></span> Concluído';
+            if (cancelRequested) {
+                await cancelJob(currentJobId);
+                addLog("Operação cancelada pelo usuário.");
+                statusBadge.innerHTML =
+                    '<span class="w-2 h-2 rounded-full bg-slate-500"></span> Cancelado';
+            } else {
+                let offset = 0;
+                let done = false;
+                while (!done && !cancelRequested) {
+                    await new Promise((resolve) => setTimeout(resolve, 1000));
+                    if (cancelRequested) break;
+
+                    const statusResponse = await fetch(
+                        `/api/shortcuts/ofertas/status/${currentJobId}?offset=${offset}`,
+                        {
+                            cache: "no-store",
+                            signal: abortController.signal,
+                        }
+                    );
+                    if (!statusResponse.ok) {
+                        const error = await statusResponse.json().catch(() => ({}));
+                        throw new Error(error.error || `Erro HTTP ${statusResponse.status}`);
+                    }
+
+                    const statusData = await statusResponse.json();
+                    if (cancelRequested) break;
+                    statusData.events.forEach(processLogLine);
+                    offset = statusData.next_offset;
+                    done = statusData.done;
+                }
+
+                if (cancelRequested) {
+                    addLog("Operação cancelada pelo usuário.");
+                    statusBadge.innerHTML =
+                        '<span class="w-2 h-2 rounded-full bg-slate-500"></span> Cancelado';
+                } else if (hasError) {
+                    statusBadge.innerHTML =
+                        '<span class="w-2 h-2 rounded-full bg-rose-500"></span> Erro';
+                } else {
+                    statusBadge.innerHTML =
+                        '<span class="w-2 h-2 rounded-full bg-emerald-500"></span> Concluído';
+                }
+            }
         } catch (error) {
-            addLog(`Falha na comunicação: ${error.message}`, "error");
-            statusBadge.innerHTML =
-                '<span class="w-2 h-2 rounded-full bg-rose-500"></span> Erro';
+            if (cancelRequested || abortController?.signal.aborted || error.name === "AbortError") {
+                addLog("Operação cancelada pelo usuário.");
+                statusBadge.innerHTML =
+                    '<span class="w-2 h-2 rounded-full bg-slate-500"></span> Cancelado';
+            } else {
+                addLog(`Falha na comunicação: ${error.message}`, "error");
+                statusBadge.innerHTML =
+                    '<span class="w-2 h-2 rounded-full bg-rose-500"></span> Erro';
+            }
         } finally {
-            btnRun.disabled = false;
+            isRunning = false;
+            abortController = null;
+            currentJobId = null;
+            cancelRequested = false;
+            btnRunLabel.textContent = "Iniciar Processo";
+            btnRun.classList.remove("bg-rose-600", "hover:bg-rose-700");
+            btnRun.classList.add("bg-brand-600", "hover:bg-brand-700");
         }
     });
 
@@ -172,6 +256,7 @@ document.addEventListener("DOMContentLoaded", () => {
         } else if (line.startsWith("SUCCESS:")) {
             addLog(line.replace("SUCCESS:", ""), "success");
         } else if (line.startsWith("ERROR:")) {
+            hasError = true;
             addLog(line.replace("ERROR:", ""), "error");
         } else if (line.startsWith("REPORT:")) {
             const reportData = line.replace("REPORT:", "").trim();
