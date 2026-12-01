@@ -124,11 +124,10 @@ class CanvasAuditoriaService:
                 course_id = curso["id"]
                 course_name = curso.get("name", f"Curso sem nome ({course_id})")
 
-                if index == 1 or index % 10 == 0 or index == len(cursos):
-                    yield self._emit(
-                        "log",
-                        f"   Auditando curso {index}/{len(cursos)}: {course_id}...",
-                    )
+                yield self._emit(
+                    "log",
+                    f"   Auditando curso {index}/{len(cursos)}: {course_id}...",
+                )
 
                 match_codigo = re.match(r"^(\d+)", course_name.strip())
                 if match_codigo:

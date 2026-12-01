@@ -67,7 +67,7 @@ Depois, acesse <http://127.0.0.1:5000>.
 Para executar com o servidor de produção incluído no projeto:
 
 ```powershell
-gunicorn --workers 3 --bind 0.0.0.0:8000 main:app
+gunicorn --worker-class gthread --workers 2 --threads 4 --timeout 600 --bind 0.0.0.0:8000 main:app
 ```
 
 > O `main.py` inicia o Flask em modo de desenvolvimento (`debug=True`). Use

@@ -248,7 +248,7 @@ document.addEventListener("DOMContentLoaded", () => {
             const response = await fetch("/api/shortcuts/auditoria/execute", {
                 method: "POST",
                 headers: {
-                    "Accept": "text/event-stream",
+                    "Accept": "application/x-ndjson",
                 },
                 body: formData,
                 signal: abortController.signal,
