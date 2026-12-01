@@ -21,6 +21,9 @@ document.addEventListener("DOMContentLoaded", () => {
     let subaccountCourses = 0;
     let abortController = null;
     let isRunning = false;
+    let currentJobId = null;
+    let pollTimeoutId = null;
+    let cancelRequested = false;
 
     function resetProgress() {
         totalCourses = 0;
@@ -84,57 +87,6 @@ document.addEventListener("DOMContentLoaded", () => {
         };
         statusBadge.className = `text-xs font-semibold flex items-center gap-2 ${textColors[state]}`;
         statusBadge.innerHTML = `<span class="w-2 h-2 rounded-full ${colors[state]}"></span> ${text}`;
-    }
-
-    async function createContentReader(body) {
-        const originalReader = body.getReader();
-        const firstChunk = await originalReader.read();
-
-        if (firstChunk.done) {
-            return originalReader;
-        }
-
-        const firstBytes = firstChunk.value;
-        const isGzip =
-            firstBytes.length >= 2 &&
-            firstBytes[0] === 0x1f &&
-            firstBytes[1] === 0x8b;
-
-        if (!isGzip) {
-            let pendingChunk = firstChunk;
-            return {
-                read: async () => {
-                    if (pendingChunk) {
-                        const chunk = pendingChunk;
-                        pendingChunk = null;
-                        return chunk;
-                    }
-                    return originalReader.read();
-                },
-            };
-        }
-
-        if (!("DecompressionStream" in window)) {
-            throw new Error("A resposta chegou comprimida, mas este navegador não suporta descompressão GZip.");
-        }
-
-        const pipe = new ReadableStream({
-            start(controller) {
-                controller.enqueue(firstBytes);
-            },
-            async pull(controller) {
-                const chunk = await originalReader.read();
-                if (chunk.done) {
-                    controller.close();
-                } else {
-                    controller.enqueue(chunk.value);
-                }
-            },
-        });
-
-        return pipe
-            .pipeThrough(new DecompressionStream("gzip"))
-            .getReader();
     }
 
     function downloadExcel(base64Data, filename) {
@@ -216,11 +168,32 @@ document.addEventListener("DOMContentLoaded", () => {
     btnRun.addEventListener("click", (e) => {
         if (!isRunning) return;
         e.preventDefault();
-        abortController?.abort();
+        if (cancelRequested) return;
+        cancelRequested = true;
+        if (currentJobId) {
+            abortController?.abort();
+            cancelAuditJob(currentJobId);
+        }
     });
+
+    async function cancelAuditJob(jobId) {
+        try {
+            const response = await fetch(`/api/shortcuts/auditoria/cancel/${jobId}`, {
+                method: "POST",
+                cache: "no-store",
+            });
+            if (!response.ok) {
+                const errData = await response.json().catch(() => ({}));
+                throw new Error(errData.error || `Erro HTTP ${response.status}`);
+            }
+        } catch (err) {
+            appendLog(`[ERRO] Não foi possível cancelar a auditoria: ${err.message}`, "error");
+        }
+    }
 
     form.addEventListener("submit", async (e) => {
         e.preventDefault();
+        if (isRunning) return;
 
         const apiToken = apiTokenInput.value.trim();
         const subcontas = subcontasInput.value.trim();
@@ -229,6 +202,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
         isRunning = true;
         abortController = new AbortController();
+        currentJobId = null;
+        cancelRequested = false;
         btnRunLabel.textContent = "Cancelar operação";
         btnRun.classList.remove("bg-brand-600", "hover:bg-brand-700");
         btnRun.classList.add("bg-rose-600", "hover:bg-rose-700");
@@ -245,65 +220,71 @@ document.addEventListener("DOMContentLoaded", () => {
             formData.append("api_token", apiToken);
             formData.append("subcontas", subcontas);
 
-            const response = await fetch("/api/shortcuts/auditoria/execute", {
+            const startResponse = await fetch("/api/shortcuts/auditoria/start", {
                 method: "POST",
                 headers: {
-                    "Accept": "text/event-stream",
+                    "Accept": "application/json",
                 },
                 body: formData,
                 signal: abortController.signal,
                 cache: "no-store",
             });
 
-            if (!response.ok) {
-                const errData = await response.json().catch(() => ({}));
-                throw new Error(errData.error || `Erro HTTP ${response.status}`);
+            if (!startResponse.ok) {
+                const errData = await startResponse.json().catch(() => ({}));
+                throw new Error(errData.error || `Erro HTTP ${startResponse.status}`);
             }
 
-            const reader = await createContentReader(response.body);
-            const decoder = new TextDecoder("utf-8");
-            let buffer = "";
+            const startData = await startResponse.json();
+            currentJobId = startData.job_id;
+            if (!currentJobId) {
+                throw new Error("O servidor não retornou o identificador da execução.");
+            }
 
-            const processSseFrame = (frame, isFinalFrame = false) => {
-                const dataLines = frame
-                    .split(/\r?\n/)
-                    .filter(
-                        (line) =>
-                            line.trim() &&
-                            !line.startsWith(":") &&
-                            line.startsWith("data:")
-                    )
-                    .map((line) => line.replace(/^data:\s?/, ""));
+            if (cancelRequested) {
+                await cancelAuditJob(currentJobId);
+                appendLog("Operação cancelada pelo usuário.", "log");
+                setStatus("idle", "Operação cancelada");
+            } else {
+                let offset = 0;
+                let done = false;
+                while (!done && !cancelRequested) {
+                    await new Promise((resolve) => {
+                        pollTimeoutId = setTimeout(() => {
+                            pollTimeoutId = null;
+                            resolve();
+                        }, 1000);
+                    });
+                    if (cancelRequested) break;
 
-                if (!dataLines.length) return;
-
-                try {
-                    processEvent(JSON.parse(dataLines.join("\n")));
-                } catch (err) {
-                    if (isFinalFrame) {
-                        appendLog("[ERRO] A resposta chegou incompleta ou em formato não esperado.", "error");
-                        setStatus("error", "Erro na resposta");
-                    } else {
-                        appendLog("[AVISO] O servidor enviou dados não reconhecidos como JSON.", "error");
+                    const statusResponse = await fetch(
+                        `/api/shortcuts/auditoria/status/${currentJobId}?offset=${offset}`,
+                        {
+                            cache: "no-store",
+                            signal: abortController.signal,
+                        }
+                    );
+                    if (!statusResponse.ok) {
+                        const errData = await statusResponse.json().catch(() => ({}));
+                        throw new Error(errData.error || `Erro HTTP ${statusResponse.status}`);
                     }
-                }
-            };
 
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) {
-                    buffer += decoder.decode();
-                    if (buffer.trim()) processSseFrame(buffer, true);
-                    break;
+                    const data = await statusResponse.json();
+                    if (cancelRequested) break;
+                    for (const event of data.events) {
+                        processEvent(event);
+                    }
+                    offset = data.next_offset;
+                    done = data.done;
                 }
 
-                buffer += decoder.decode(value, { stream: true });
-                const frames = buffer.split(/\r?\n\r?\n/);
-                buffer = frames.pop();
-                frames.forEach(processSseFrame);
+                if (cancelRequested) {
+                    appendLog("Operação cancelada pelo usuário.", "log");
+                    setStatus("idle", "Operação cancelada");
+                }
             }
         } catch (err) {
-            if (abortController?.signal.aborted || err.name === "AbortError") {
+            if (cancelRequested || abortController?.signal.aborted || err.name === "AbortError") {
                 appendLog("Operação cancelada pelo usuário.", "log");
                 setStatus("idle", "Operação cancelada");
             } else {
@@ -311,8 +292,14 @@ document.addEventListener("DOMContentLoaded", () => {
                 setStatus("error", "Erro na requisição");
             }
         } finally {
+            if (pollTimeoutId !== null) {
+                clearTimeout(pollTimeoutId);
+                pollTimeoutId = null;
+            }
             isRunning = false;
             abortController = null;
+            currentJobId = null;
+            cancelRequested = false;
             btnRunLabel.textContent = "Executar Auditoria";
             btnRun.classList.remove("bg-rose-600", "hover:bg-rose-700");
             btnRun.classList.add("bg-brand-600", "hover:bg-brand-700");

@@ -1,4 +1,9 @@
+import json
+import logging
 import re
+import threading
+import time
+import uuid
 
 from flask import (
     Blueprint,
@@ -17,6 +22,9 @@ from Model.services.canvas_auditoria_service import CanvasAuditoriaService
 shortcut_periodos_bp = Blueprint("shortcut_periodos", __name__)
 shortcut_inativar_bp = Blueprint("shortcut_inativar", __name__)
 shortcut_auditoria_bp = Blueprint("shortcut_auditoria", __name__)
+
+AUDITORIA_JOBS = {}
+AUDITORIA_JOBS_LOCK = threading.Lock()
 
 STREAM_HEADERS = {
     "X-Accel-Buffering": "no",
@@ -141,35 +149,123 @@ def render_auditoria_view():
     return render_template("auditoria.html")
 
 
+def _run_auditoria_job(job_id: str, api_token: str, subcontas: str):
+    try:
+        service = CanvasAuditoriaService(api_token=api_token)
+        for emitted_event in service.auditar_cursos_stream(subcontas_raw=subcontas):
+            with AUDITORIA_JOBS_LOCK:
+                job = AUDITORIA_JOBS.get(job_id)
+                if job is None or job["cancelled"]:
+                    break
 
-@shortcut_auditoria_bp.route("/api/auditoria/execute", methods=["POST"])
-@shortcut_auditoria_bp.route("/api/shortcuts/auditoria/execute", methods=["POST"])
-def execute_auditoria():
-    payload = {}
-    if request.is_json:
-        payload = request.get_json(silent=True) or {}
+            event_text = emitted_event.strip()
+            if event_text.startswith("data:"):
+                event_text = event_text[len("data:"):].strip()
+            event = json.loads(event_text)
 
-    api_token = (payload.get("api_token") or request.form.get("api_token") or "").strip()
-    subcontas = (payload.get("subcontas") or request.form.get("subcontas") or "").strip()
+            with AUDITORIA_JOBS_LOCK:
+                job = AUDITORIA_JOBS.get(job_id)
+                if job is None or job["cancelled"]:
+                    break
+                job["events"].append(event)
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "Falha ao executar job de auditoria %s", job_id
+        )
+        with AUDITORIA_JOBS_LOCK:
+            job = AUDITORIA_JOBS.get(job_id)
+            if job is not None:
+                job["events"].append(
+                    {
+                        "type": "error",
+                        "message": "Erro inesperado durante a auditoria.",
+                    }
+                )
+    finally:
+        with AUDITORIA_JOBS_LOCK:
+            job = AUDITORIA_JOBS.get(job_id)
+            if job is not None:
+                job["done"] = True
+                job["completed_at"] = time.time()
+
+
+@shortcut_auditoria_bp.route("/api/shortcuts/auditoria/start", methods=["POST"])
+def start_auditoria():
+    api_token = request.form.get("api_token", "").strip()
+    subcontas = request.form.get("subcontas", "").strip()
 
     if not api_token or not subcontas:
         return jsonify({"error": "Informe o Token de API e pelo menos uma subconta."}), 400
 
-    service = CanvasAuditoriaService(api_token=api_token)
-    stream_generator = service.auditar_cursos_stream(subcontas_raw=subcontas)
+    now = time.time()
+    with AUDITORIA_JOBS_LOCK:
+        expired_job_ids = [
+            job_id
+            for job_id, job in AUDITORIA_JOBS.items()
+            if job["done"]
+            and now - job.get("completed_at", job["created_at"]) > 1800
+        ]
+        for job_id in expired_job_ids:
+            del AUDITORIA_JOBS[job_id]
 
-    def encode_stream():
-        for chunk in stream_generator:
-            if isinstance(chunk, str):
-                yield chunk.encode("utf-8")
-            else:
-                yield chunk
+        job_id = str(uuid.uuid4())
+        AUDITORIA_JOBS[job_id] = {
+            "events": [],
+            "done": False,
+            "cancelled": False,
+            "created_at": now,
+        }
 
-    response = Response(
-        stream_with_context(encode_stream()),
-        mimetype="text/event-stream",
-        headers=STREAM_HEADERS,
+    worker = threading.Thread(
+        target=_run_auditoria_job,
+        args=(job_id, api_token, subcontas),
+        daemon=True,
     )
-    response.headers["Content-Encoding"] = "identity"
-    response.headers["X-Content-Type-Options"] = "nosniff"
+    worker.start()
+
+    response = jsonify({"job_id": job_id})
+    response.status_code = 202
+    response.headers["Cache-Control"] = "no-store"
     return response
+
+
+@shortcut_auditoria_bp.route(
+    "/api/shortcuts/auditoria/status/<job_id>", methods=["GET"]
+)
+def auditoria_status(job_id: str):
+    offset = max(0, request.args.get("offset", 0, type=int))
+    with AUDITORIA_JOBS_LOCK:
+        job = AUDITORIA_JOBS.get(job_id)
+        if job is None:
+            payload = {"error": "Execução não encontrada ou expirada."}
+            status_code = 404
+        else:
+            payload = {
+                "events": job["events"][offset:],
+                "next_offset": len(job["events"]),
+                "done": job["done"],
+            }
+            status_code = 200
+
+    response = jsonify(payload)
+    response.status_code = status_code
+    response.headers["Cache-Control"] = "no-store, no-cache"
+    return response
+
+
+@shortcut_auditoria_bp.route(
+    "/api/shortcuts/auditoria/cancel/<job_id>", methods=["POST"]
+)
+def cancel_auditoria(job_id: str):
+    with AUDITORIA_JOBS_LOCK:
+        job = AUDITORIA_JOBS.get(job_id)
+        if job is None:
+            response = jsonify({"error": "Execução não encontrada ou expirada."})
+            response.status_code = 404
+        else:
+            job["cancelled"] = True
+            job["done"] = True
+            job.setdefault("completed_at", time.time())
+            response = jsonify({"ok": True})
+        response.headers["Cache-Control"] = "no-store"
+        return response

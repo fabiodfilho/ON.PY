@@ -11,4 +11,4 @@ COPY . .
 
 EXPOSE 7000
 
-CMD ["gunicorn", "--bind", "0.0.0.0:7000", "--worker-class", "gthread", "--workers", "2", "--threads", "4", "--timeout", "600", "main:app"]
+CMD ["gunicorn", "--bind", "0.0.0.0:7000", "--workers", "1", "--threads", "8", "--worker-class", "gthread", "--timeout", "600", "main:app"]
