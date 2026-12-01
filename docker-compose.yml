@@ -6,4 +6,4 @@ services:
     container_name: ssis_app
     restart: always
     ports:
-      - "7000:7000"
+      - "8000:8000"
