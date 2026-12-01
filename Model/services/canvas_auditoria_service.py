@@ -28,7 +28,7 @@ class CanvasAuditoriaService:
 
     def _emit(self, event_type: str, message: str, **extra) -> str:
         payload = {"type": event_type, "message": message, **extra}
-        return json.dumps(payload, ensure_ascii=False) + "\n"
+        return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
     def _fetch_all_pages(self, url: str, params=None):
         results = []

@@ -248,7 +248,7 @@ document.addEventListener("DOMContentLoaded", () => {
             const response = await fetch("/api/shortcuts/auditoria/execute", {
                 method: "POST",
                 headers: {
-                    "Accept": "application/x-ndjson",
+                    "Accept": "text/event-stream",
                 },
                 body: formData,
                 signal: abortController.signal,
@@ -264,33 +264,43 @@ document.addEventListener("DOMContentLoaded", () => {
             const decoder = new TextDecoder("utf-8");
             let buffer = "";
 
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
+            const processSseFrame = (frame, isFinalFrame = false) => {
+                const dataLines = frame
+                    .split(/\r?\n/)
+                    .filter(
+                        (line) =>
+                            line.trim() &&
+                            !line.startsWith(":") &&
+                            line.startsWith("data:")
+                    )
+                    .map((line) => line.replace(/^data:\s?/, ""));
 
-                buffer += decoder.decode(value, { stream: true });
-                const lines = buffer.split("\n");
-                buffer = lines.pop();
+                if (!dataLines.length) return;
 
-                for (const line of lines) {
-                    if (!line.trim()) continue;
-                    try {
-                        const event = JSON.parse(line);
-                        processEvent(event);
-                    } catch (err) {
+                try {
+                    processEvent(JSON.parse(dataLines.join("\n")));
+                } catch (err) {
+                    if (isFinalFrame) {
+                        appendLog("[ERRO] A resposta chegou incompleta ou em formato não esperado.", "error");
+                        setStatus("error", "Erro na resposta");
+                    } else {
                         appendLog("[AVISO] O servidor enviou dados não reconhecidos como JSON.", "error");
                     }
                 }
-            }
+            };
 
-            buffer += decoder.decode();
-            if (buffer.trim()) {
-                try {
-                    processEvent(JSON.parse(buffer));
-                } catch (err) {
-                    appendLog("[ERRO] A resposta chegou incompleta ou em formato não esperado.", "error");
-                    setStatus("error", "Erro na resposta");
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) {
+                    buffer += decoder.decode();
+                    if (buffer.trim()) processSseFrame(buffer, true);
+                    break;
                 }
+
+                buffer += decoder.decode(value, { stream: true });
+                const frames = buffer.split(/\r?\n\r?\n/);
+                buffer = frames.pop();
+                frames.forEach(processSseFrame);
             }
         } catch (err) {
             if (abortController?.signal.aborted || err.name === "AbortError") {

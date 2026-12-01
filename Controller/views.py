@@ -167,7 +167,7 @@ def execute_auditoria():
 
     response = Response(
         stream_with_context(encode_stream()),
-        mimetype="application/x-ndjson",
+        mimetype="text/event-stream",
         headers=STREAM_HEADERS,
     )
     response.headers["Content-Encoding"] = "identity"
