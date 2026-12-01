@@ -15,6 +15,9 @@ document.addEventListener('DOMContentLoaded', () => {
     let totalKnown = false;
     let abortController = null;
     let isRunning = false;
+    let currentJobId = null;
+    let cancelRequested = false;
+    let pollTimeoutId = null;
 
     toggleTokenBtn?.addEventListener('click', () => {
         const type = apiTokenInput.getAttribute('type') === 'password' ? 'text' : 'password';
@@ -55,7 +58,14 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!isRunning) return;
 
         e.preventDefault();
-        abortController?.abort();
+        if (cancelRequested) return;
+        cancelRequested = true;
+        if (currentJobId) {
+            abortController?.abort();
+            cancelJob(currentJobId).catch((err) => {
+                appendLog(`Falha ao cancelar: ${err.message}`, 'error');
+            });
+        }
     });
 
     function appendLog(msg, type = 'info') {
@@ -73,8 +83,41 @@ document.addEventListener('DOMContentLoaded', () => {
         statusBadge.innerHTML = `<span class="w-2 h-2 rounded-full ${colorClass}"></span> ${text}`;
     }
 
+    function processEvent(item) {
+        if (item.type !== 'done') {
+            appendLog(item.message, item.type);
+
+            const totalMatch = item.message.match(/Total de (\d+) curso\(s\) único\(s\) para atualizar/);
+            if (totalMatch) {
+                totalCourses = Number(totalMatch[1]);
+                totalKnown = true;
+            }
+
+            if (item.message.match(/^(?:Curso ID|Falha no curso ID|Erro de conexão no curso ID)\b/)) {
+                processedCourses += 1;
+            }
+
+            updateProgress();
+        } else {
+            processedCourses = totalCourses;
+            updateProgress();
+        }
+    }
+
+    async function cancelJob(jobId) {
+        const response = await fetch(`/api/shortcuts/periodos/cancel/${jobId}`, {
+            method: 'POST',
+            cache: 'no-store'
+        });
+        if (!response.ok) {
+            const error = await response.json().catch(() => ({}));
+            throw new Error(error.error || `Erro HTTP ${response.status}`);
+        }
+    }
+
     execForm?.addEventListener('submit', async (e) => {
         e.preventDefault();
+        if (isRunning) return;
 
         const formData = new FormData(execForm);
         const data = Object.fromEntries(formData.entries());
@@ -83,6 +126,8 @@ document.addEventListener('DOMContentLoaded', () => {
         resetProgress();
         isRunning = true;
         abortController = new AbortController();
+        currentJobId = null;
+        cancelRequested = false;
         btnRunLabel.textContent = 'Cancelar operação';
         btnRun.classList.remove('bg-brand-600', 'hover:bg-brand-700');
         btnRun.classList.add('bg-rose-600', 'hover:bg-rose-700');
@@ -90,65 +135,70 @@ document.addEventListener('DOMContentLoaded', () => {
         appendLog('Iniciando comunicação com a API do Canvas...');
 
         try {
-            const response = await fetch('/api/shortcuts/periodos/execute', {
+            const startResponse = await fetch('/api/shortcuts/periodos/start', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(data),
-                signal: abortController.signal
+                signal: abortController.signal,
+                cache: 'no-store'
             });
 
-            if (!response.ok) {
-                const errJson = await response.json().catch(() => ({}));
-                throw new Error(errJson.error || `Erro HTTP ${response.status}`);
+            if (!startResponse.ok) {
+                const errJson = await startResponse.json().catch(() => ({}));
+                throw new Error(errJson.error || `Erro HTTP ${startResponse.status}`);
             }
 
-            const reader = response.body.getReader();
-            const decoder = new TextDecoder();
-            let buffer = '';
+            const startData = await startResponse.json();
+            currentJobId = startData.job_id;
+            if (!currentJobId) {
+                throw new Error('O servidor não retornou o identificador da execução.');
+            }
 
-            while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
+            if (cancelRequested) {
+                await cancelJob(currentJobId);
+                appendLog('Operação cancelada pelo usuário.');
+                setStatus('Cancelado', 'bg-slate-500');
+            } else {
+                let offset = 0;
+                let done = false;
+                while (!done && !cancelRequested) {
+                    await new Promise((resolve) => {
+                        pollTimeoutId = setTimeout(() => {
+                            pollTimeoutId = null;
+                            resolve();
+                        }, 1000);
+                    });
+                    if (cancelRequested) break;
 
-                buffer += decoder.decode(value, { stream: true });
-                const lines = buffer.split('\n');
-                buffer = lines.pop();
-
-                for (const line of lines) {
-                    if (!line.trim()) continue;
-                    try {
-                        const item = JSON.parse(line);
-                        if (item.type !== 'done') {
-                            appendLog(item.message, item.type);
-
-                            const totalMatch = item.message.match(/Total de (\d+) curso\(s\) único\(s\) para atualizar/);
-                            if (totalMatch) {
-                                totalCourses = Number(totalMatch[1]);
-                                totalKnown = true;
-                            }
-
-                            if (item.message.match(/^(?:Curso ID|Falha no curso ID|Erro de conexão no curso ID)\b/)) {
-                                processedCourses += 1;
-                            }
-
-                            updateProgress();
-                        } else {
-                            processedCourses = totalCourses;
-                            updateProgress();
-                        }
-                    } catch (err) {
-                        appendLog(line, 'info');
+                    const statusResponse = await fetch(
+                        `/api/shortcuts/periodos/status/${currentJobId}?offset=${offset}`,
+                        { cache: 'no-store', signal: abortController.signal }
+                    );
+                    if (!statusResponse.ok) {
+                        const error = await statusResponse.json().catch(() => ({}));
+                        throw new Error(error.error || `Erro HTTP ${statusResponse.status}`);
                     }
+
+                    const statusData = await statusResponse.json();
+                    if (cancelRequested) break;
+                    statusData.events.forEach(processEvent);
+                    offset = statusData.next_offset;
+                    done = statusData.done;
+                }
+
+                if (cancelRequested) {
+                    appendLog('Operação cancelada pelo usuário.');
+                    setStatus('Cancelado', 'bg-slate-500');
+                } else {
+                    setStatus('Concluído!', 'bg-emerald-500');
+                    processedCourses = totalCourses;
+                    updateProgress();
+                    appendLog('Processo finalizado.', 'success');
                 }
             }
 
-            setStatus('Concluído!', 'bg-emerald-500');
-            processedCourses = totalCourses;
-            updateProgress();
-            appendLog('Processo finalizado.', 'success');
-
         } catch (err) {
-            if (abortController?.signal.aborted || err.name === 'AbortError') {
+            if (cancelRequested || abortController?.signal.aborted || err.name === 'AbortError') {
                 appendLog('Operação cancelada pelo usuário.', 'info');
                 setStatus('Cancelado', 'bg-slate-500');
             } else {
@@ -156,8 +206,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 setStatus('Erro na execução', 'bg-rose-500');
             }
         } finally {
+            if (pollTimeoutId !== null) clearTimeout(pollTimeoutId);
+            pollTimeoutId = null;
             isRunning = false;
             abortController = null;
+            currentJobId = null;
             btnRunLabel.textContent = 'Atualizar Períodos';
             btnRun.classList.remove('bg-rose-600', 'hover:bg-rose-700');
             btnRun.classList.add('bg-brand-600', 'hover:bg-brand-700');
